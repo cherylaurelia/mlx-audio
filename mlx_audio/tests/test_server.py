@@ -1,3 +1,4 @@
+import asyncio
 import functools
 import inspect
 import io
@@ -21,7 +22,12 @@ pytest.importorskip("multipart", reason="python-multipart is required for server
 
 from fastapi.testclient import TestClient
 
-from mlx_audio.server import _stream_inference_results, _stream_transcription, app
+from mlx_audio.server import (
+    _first_inference_chunk,
+    _stream_inference_results,
+    _stream_transcription,
+    app,
+)
 from mlx_audio.server_inference import InferenceResultChunk
 from mlx_audio.utils import resample_audio
 
@@ -260,6 +266,77 @@ def test_tts_speech_load_failure_returns_500(client, mock_model_provider):
     body = response.json()
     assert "detail" in body
     assert "some-model" in body["detail"]
+
+
+def _tts_model(generate):
+    model = MagicMock()
+    model.generate = MagicMock(side_effect=generate)
+    return model
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_tts_speech_generation_failure_returns_500(client, mock_model_provider, stream):
+    """A failure while generating must reach the client, not end a 200 early."""
+
+    def generate_without_misaki(input_text: str, **kwargs):
+        raise ImportError("Kokoro requires the optional 'misaki' package")
+
+    mock_model_provider.load_model = MagicMock(
+        return_value=_tts_model(generate_without_misaki)
+    )
+
+    response = client.post(
+        "/v1/audio/speech",
+        json={"model": "kokoro", "input": "hi", "stream": stream},
+    )
+
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("application/json")
+    assert "misaki" in response.json()["detail"]
+
+
+def test_tts_speech_without_audio_returns_400(client, mock_model_provider):
+    def generate(input_text: str, **kwargs):
+        return iter(())
+
+    mock_model_provider.load_model = MagicMock(return_value=_tts_model(generate))
+
+    response = client.post("/v1/audio/speech", json={"model": "tts", "input": "hi"})
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "No audio generated"}
+
+
+def test_tts_speech_streaming_sends_the_first_chunk(client, mock_model_provider):
+    mock_model_provider.load_model = MagicMock(
+        return_value=_tts_model(sync_mock_audio_stream_generator)
+    )
+
+    response = client.post(
+        "/v1/audio/speech",
+        json={"model": "tts", "input": "hi", "stream": True, "response_format": "pcm"},
+    )
+
+    assert response.status_code == 200
+    assert len(response.content) == 16000 * 2
+
+
+def test_tts_speech_encoding_failure_returns_500(client, mock_model_provider):
+    mock_model_provider.load_model = MagicMock(
+        return_value=_tts_model(sync_mock_audio_stream_generator)
+    )
+
+    with patch(
+        "mlx_audio.server.audio_write",
+        side_effect=ValueError("Unsupported output format: aac"),
+    ):
+        response = client.post(
+            "/v1/audio/speech",
+            json={"model": "tts", "input": "hi", "response_format": "aac"},
+        )
+
+    assert response.status_code == 500
+    assert "Unsupported output format: aac" in response.json()["detail"]
 
 
 def test_stt_transcriptions_bad_model_returns_404(client, mock_model_provider):
@@ -1348,6 +1425,35 @@ class _FakeInferenceHandle:
 class _ConnectedRequest:
     async def is_disconnected(self):
         return False
+
+
+class _DisconnectedRequest:
+    async def is_disconnected(self):
+        return True
+
+
+async def test_first_inference_chunk_cancels_when_client_disconnects():
+    handle = _FakeInferenceHandle([])
+
+    chunk = await _first_inference_chunk(
+        handle, _DisconnectedRequest(), poll_seconds=0.01
+    )
+
+    assert chunk is None
+    assert handle.cancelled
+
+
+async def test_first_inference_chunk_cancels_when_the_route_is_cancelled():
+    class CancelledRequest:
+        async def is_disconnected(self):
+            raise asyncio.CancelledError
+
+    handle = _FakeInferenceHandle([])
+
+    with pytest.raises(asyncio.CancelledError):
+        await _first_inference_chunk(handle, CancelledRequest(), poll_seconds=0.01)
+
+    assert handle.cancelled
 
 
 async def test_stream_inference_results_reports_ndjson_error():

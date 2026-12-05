@@ -12,6 +12,7 @@ import inspect
 import io
 import json
 import os
+import queue
 import subprocess
 import time
 import uuid
@@ -959,11 +960,18 @@ async def _next_inference_chunk(handle: InferenceHandle) -> InferenceResultChunk
 
 
 async def _stream_inference_results(
-    handle: InferenceHandle, request: Request, *, ndjson_errors: bool = False
+    handle: InferenceHandle,
+    request: Request,
+    *,
+    ndjson_errors: bool = False,
+    first_chunk: InferenceResultChunk | None = None,
 ):
     try:
         while True:
-            chunk = await _next_inference_chunk(handle)
+            if first_chunk is None:
+                chunk = await _next_inference_chunk(handle)
+            else:
+                chunk, first_chunk = first_chunk, None
             if chunk.kind == "done":
                 break
             if chunk.kind == "error":
@@ -983,6 +991,24 @@ async def _stream_inference_results(
         ) + "\n"
     finally:
         handle.cancel()
+
+
+async def _first_inference_chunk(
+    handle: InferenceHandle, request: Request, poll_seconds: float = 0.1
+) -> InferenceResultChunk | None:
+    try:
+        while True:
+            try:
+                return await asyncio.to_thread(
+                    handle.result_queue.get, timeout=poll_seconds
+                )
+            except queue.Empty:
+                if await request.is_disconnected():
+                    handle.cancel()
+                    return None
+    except BaseException:
+        handle.cancel()
+        raise
 
 
 async def _await_inference_result(handle: InferenceHandle):
@@ -1081,8 +1107,19 @@ async def tts_speech(payload: SpeechRequest, request: Request):
         normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
         stream=payload.stream,
     )
+    first_chunk = await _first_inference_chunk(handle, request)
+    if first_chunk is None:
+        return Response(status_code=499)
+    if first_chunk.kind == "error":
+        handle.cancel()
+        error = first_chunk.error
+        if isinstance(error, HTTPException):
+            raise error
+        raise HTTPException(
+            status_code=500, detail=f"Speech generation failed: {error}"
+        ) from error
     return StreamingResponse(
-        _stream_inference_results(handle, request),
+        _stream_inference_results(handle, request, first_chunk=first_chunk),
         media_type=f"audio/{payload.response_format}",
         headers={
             "Content-Disposition": f"attachment; filename=speech.{payload.response_format}"
